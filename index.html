@@ -1,0 +1,337 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="manifest" href="manifest.json"><meta name="theme-color" content="#06603a">
+<title>kPrint</title>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--fg:#111;--go:#06603a}
+@media(prefers-color-scheme:dark){:root{--bg:#000;--fg:#fff;--go:#0a7d4c}}
+body{margin:0 auto;max-width:520px;padding:16px;font:22px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+button,.big{display:block;box-sizing:border-box;width:100%;min-height:72px;margin:12px 0;padding:18px;border:3px solid var(--go);border-radius:12px;font:bold 24px system-ui,sans-serif;text-align:center;background:var(--bg);color:var(--fg)}
+.main,.on{background:var(--go);color:#fff}
+.row{display:flex;gap:12px;align-items:center}
+button:disabled{opacity:.4}
+#status{font-weight:bold}
+#preview canvas{width:100%;border:1px solid #888}
+#work{position:absolute;left:-20000px;top:0;background:#fff;color:#000}
+[hidden]{display:none!important}
+label,summary{display:block;margin:12px 0}
+select,input[type=text]{display:block;box-sizing:border-box;width:100%;font:inherit;padding:12px}
+input[type=checkbox]{width:24px;height:24px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}.grid button{margin:0}
+#ed{width:100%;touch-action:none}
+#preview canvas{display:block;margin:4px 0 16px}
+#go{position:sticky;bottom:8px}
+</style>
+<h1>kPrint</h1>
+<p id="status" aria-live="polite">Choose a file or photos to print.</p>
+<label class="big main"><span id="pick">Choose file</span><input id="file" type="file" hidden multiple accept=".pdf,.doc,.docx,image/*"></label>
+<div id="options" hidden>
+<button id="clear">✕ Remove and start again</button>
+<div id="thumbs"></div>
+<div id="editor" hidden><p>Drag a box on the photo to crop it.</p><canvas id="ed"></canvas>
+<div class="grid"><button data-e="rot">Rotate</button><button data-e="con">More contrast</button><button data-e="bright">Brighter</button><button data-e="dark">Darker</button><button data-e="reset">Undo edits</button><button data-e="del">Remove photo</button></div>
+<button id="done" class="main">Done editing</button></div>
+<label>Layout<select id="layout"><option value="1">1 page on each sheet</option><option value="2">2 pages on each sheet</option><option value="4">4 pages on each sheet</option><option value="id">ID card, front and back</option><option value="pass">8 passport photos</option></select></label>
+<div class="row"><button id="bw" class="on">Black</button><button id="col">Colour</button></div>
+<div class="row"><button id="less" aria-label="Fewer copies">−</button><b id="copies" style="white-space:nowrap">1 copy</b><button id="more" aria-label="More copies">+</button></div>
+<details><summary>More options</summary>
+<label>Pages of document (blank = all)<input id="pages" type="text" placeholder="1-3, 5"></label>
+<label>Quality<select id="q"><option value="NORMAL">Normal</option><option value="DRAFT">Draft, saves ink</option><option value="HIGH">High</option></select></label>
+<label><input id="fill" type="checkbox"> Photo fills the space (edges get cut)</label>
+<label><input id="rev" type="checkbox"> Print last sheet first</label></details>
+<div id="preview"></div>
+<button id="stop" hidden>Stop after this sheet</button>
+<button id="go" class="main">Print</button>
+</div>
+<div id="work"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/docx-preview@0.3.3/dist/docx-preview.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<script>
+const W=2480,H=3507,M=47,UEL='\x1b%-12345X';
+const $=id=>document.getElementById(id), say=t=>$('status').textContent=t;
+const bytes=s=>new TextEncoder().encode(s);
+let pages=[],bpp=1,copies=1,dev,ep;
+
+async function openPrinter(){
+  dev=(await navigator.usb.getDevices()).find(d=>d.vendorId===0x04f9)
+    ||await navigator.usb.requestDevice({filters:[{vendorId:0x04f9}]});
+  await dev.open();
+  if(!dev.configuration) await dev.selectConfiguration(1);
+  for(const i of dev.configuration.interfaces) for(const a of i.alternates){
+    const out=a.endpoints.find(e=>e.direction==='out'&&e.type==='bulk');
+    if(a.interfaceClass!==7||a.interfaceProtocol>2||!out) continue;
+    await dev.claimInterface(i.interfaceNumber);
+    await dev.selectAlternateInterface(i.interfaceNumber,a.alternateSetting);
+    ep=out.endpointNumber; return;
+  }
+  throw Error('No printer found');
+}
+async function send(u){
+  for(let i=0;i<u.length;i+=16384){
+    const r=await dev.transferOut(ep,u.slice(i,i+16384));
+    if(r.status!=='ok') throw Error('USB '+r.status);
+  }
+}
+
+function jobStart(bpp){
+  return UEL+'@PJL \n'+['PAPER=A4','BORDERLESS=OFF','JTTOPMARGIN=300','JTBOTMARGIN=300',
+    'JTLEFTMARGIN=300','JTRIGHTMARGIN=300','RENDERMODE='+(bpp===3?'COLOR':'GRAYSCALE'),
+    'PRINTQUALITY='+$('q').value,'DUPLEX=OFF','MEDIATYPE=REGULAR','SOURCETRAY=AUTO','FIDELITY=TRUE']
+    .map(s=>'@PJL SET '+s+'\n').join('')+'@PJL ENTER LANGUAGE=PWGRASTER\nRaS2';
+}
+
+async function encodePage(canvas,bpp){
+  const px=canvas.getContext('2d').getImageData(0,0,W,H).data;
+  const h=new Uint8Array(1796), v=new DataView(h.buffer);
+  h.set(bytes('PwgRaster'),0); h.set(bytes('auto'),128);
+  for(const [o,x] of [[276,300],[280,300],[352,595],[356,842],[372,W],[376,H],[384,8],
+    [388,8*bpp],[392,W*bpp],[400,bpp===3?19:18],[420,bpp]]) v.setUint32(o,x);
+  const row=y=>{
+    const r=new Uint8Array(W*bpp);
+    for(let x=0,i=y*W*4;x<W;x++,i+=4){
+      if(bpp===3){r[x*3]=px[i];r[x*3+1]=px[i+1];r[x*3+2]=px[i+2];}
+      else r[x]=(px[i]*299+px[i+1]*587+px[i+2]*114)/1000;
+    }
+    return r;
+  };
+  const out=[h], buf=new Uint8Array(W*bpp+W+16);
+  let cur=row(0);
+  const eq=(a,b)=>{for(let k=0;k<bpp;k++) if(cur[a*bpp+k]!==cur[b*bpp+k]) return false; return true;};
+  for(let y=0;y<H;){
+    const next=y+1<H?row(y+1):null;
+    const rep=next&&next.every((b,k)=>b===cur[k])?2:1;
+    let n=0; buf[n++]=rep-1;
+    for(let i=0;i<W;){
+      let j=i+1, literal=false;
+      if(j<W&&eq(i,j)){ while(j<W&&j-i<128&&eq(i,j)) j++; buf[n++]=j-i-1; }
+      else if(j>=W) buf[n++]=0;
+      else { while(j<W&&j-i<128&&!(j+1<W&&eq(j,j+1))) j++; buf[n++]=(257-(j-i))&255; literal=true; }
+      const part=cur.subarray(i*bpp,(literal?j:i+1)*bpp);
+      buf.set(part,n); n+=part.length; i=j;
+    }
+    out.push(buf.slice(0,n));
+    y+=rep;
+    cur=rep===2?(y<H?row(y):null):next;
+  }
+  return new Uint8Array(await new Blob(out).arrayBuffer());
+}
+
+function blankRow(c){
+  const from=Math.floor(c.height*.85), n=c.width*4,
+    d=c.getContext('2d').getImageData(0,from,c.width,c.height-from).data;
+  for(let r=c.height-from-1;r>=0;r--){
+    let white=true;
+    for(let i=r*n;i<(r+1)*n;i+=4) if(d[i]<245||d[i+1]<245||d[i+2]<245){white=false;break;}
+    if(white) return from+r+1;
+  }
+  return c.height;
+}
+
+async function fromWord(f){
+  const box=$('work'); box.innerHTML='';
+  await docx.renderAsync(f,box,null,{inWrapper:false,useBase64URL:true});
+  await new Promise(r=>setTimeout(r,800));
+  const out=[];
+  for(const s of box.querySelectorAll('section.docx')){
+    const st=getComputedStyle(s), k=W/s.offsetWidth, page=parseFloat(st.minHeight)||s.offsetWidth*1.414,
+      top=parseFloat(st.paddingTop), bottom=parseFloat(st.paddingBottom);
+    let y=0;
+    do{
+      const off=y?top:0, rest=s.offsetHeight-y, last=rest<=page-off+4;
+      const c=await html2canvas(s,{scale:k,y,height:last?rest:page-off-bottom,backgroundColor:'#fff'});
+      const cut=last?c.height:blankRow(c);
+      const p=document.createElement('canvas'); p.width=W; p.height=Math.round(Math.max(page*k,off*k+cut));
+      const g=p.getContext('2d'); g.fillStyle='#fff'; g.fillRect(0,0,p.width,p.height);
+      g.drawImage(c,0,0,c.width,cut,0,off*k,c.width,cut);
+      const blob=await new Promise(r=>p.toBlob(r));
+      out.push(()=>createImageBitmap(blob));
+      if(last) break;
+      y+=cut/k;
+    }while(y<s.offsetHeight-bottom-2);
+  }
+  box.innerHTML=''; return out;
+}
+
+async function fromPdf(f){
+  pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  const pdf=await pdfjsLib.getDocument({data:await f.arrayBuffer(),isEvalSupported:false}).promise;
+  return Array.from({length:pdf.numPages},(_,i)=>async()=>{
+    const p=await pdf.getPage(i+1), s=p.getViewport({scale:1}),
+      view=p.getViewport({scale:3500/Math.max(s.width,s.height)}), c=document.createElement('canvas');
+    c.width=view.width; c.height=view.height;
+    await p.render({canvasContext:c.getContext('2d'),viewport:view,intent:'print'}).promise;
+    return c;
+  });
+}
+
+let items=[],editing,base,start,gen=0,stop=false;
+const cv=(w,h)=>Object.assign(document.createElement('canvas'),{width:w,height:h});
+const fresh=()=>({rot:0,b:1,k:1,crop:[0,0,1,1]});
+const isPhoto=()=>!!items[0]?.photo;
+
+async function pic(it){
+  const s=await it.get(); if(!it.photo) return s;
+  const side=it.rot%2, rw=side?s.height:s.width, rh=side?s.width:s.height, [x,y,w,h]=it.crop;
+  const c=cv(Math.max(1,Math.round(rw*w)),Math.max(1,Math.round(rh*h))), g=c.getContext('2d');
+  g.filter=`brightness(${it.b}) contrast(${it.k})`;
+  g.translate(rw/2-x*rw,rh/2-y*rh); g.rotate(it.rot*Math.PI/2);
+  g.drawImage(s,-s.width/2,-s.height/2);
+  return c;
+}
+function cells(){
+  const t=$('layout').value, w=W-2*M, h=H-2*M;
+  if(t==='2') return [0,1].map(i=>[M,M+i*(h+M)/2,w,(h-M)/2]);
+  if(t==='4') return [0,1,2,3].map(i=>[M+(i%2)*(w+M)/2,M+(i>>1)*(h+M)/2,(w-M)/2,(h-M)/2]);
+  if(t==='id') return [300,1050].map(y=>[(W-1011)/2,y,1011,638]);
+  if(t==='pass') return [0,1,2,3,4,5,6,7].map(i=>[2*M+(i%4)*460,2*M+(i>>2)*580,413,531]);
+  return [[M,M,w,h]];
+}
+function place(g,s,[x,y,w,h],cover,fixed){
+  const turn=!fixed&&(s.width>s.height)!==(w>h), sw=turn?s.height:s.width, sh=turn?s.width:s.height,
+    k=(cover?Math.max:Math.min)(w/sw,h/sh);
+  g.save(); g.beginPath(); g.rect(x,y,w,h); g.clip(); g.translate(x+w/2,y+h/2);
+  if(turn) g.rotate(Math.PI/2);
+  g.drawImage(s,-s.width*k/2,-s.height*k/2,s.width*k,s.height*k); g.restore();
+}
+function plan(){
+  let list=items; const t=$('pages').value.trim();
+  if(t&&!isPhoto()){
+    const want=t.split(',').map(p=>{const [a,b=a]=p.split('-').map(Number); return [a,b];});
+    list=items.filter((_,i)=>want.some(([a,b])=>i+1>=a&&i+1<=b));
+  }
+  if($('layout').value==='pass') return list.map(it=>Array(8).fill(it));
+  const n=cells().length, out=[];
+  for(let i=0;i<list.length;i+=n) out.push(list.slice(i,i+n));
+  return out;
+}
+async function compose(group){
+  const c=cv(W,H), g=c.getContext('2d'), t=$('layout').value, fixed=t==='id'||t==='pass', slots=cells(), seen=new Map();
+  g.fillStyle='#fff'; g.fillRect(0,0,W,H);
+  for(let i=0;i<group.length;i++){
+    const it=group[i];
+    if(!seen.has(it)) seen.set(it,await pic(it));
+    place(g,seen.get(it),slots[i],t==='pass'||(it.photo&&$('fill').checked),fixed);
+  }
+  return c;
+}
+async function preview(){
+  const my=++gen, box=$('preview'), groups=plan(), side=$('layout').value==='2';
+  box.replaceChildren(); $('go').disabled=true;
+  for(let i=0;i<groups.length;i++){
+    say(`Preparing preview ${i+1} of ${groups.length}…`);
+    const s=await compose(groups[i]); if(my!==gen) return;
+    const v=cv(side?848:600,side?600:848), g=v.getContext('2d');
+    if(side){g.translate(0,600); g.rotate(-Math.PI/2);}
+    g.drawImage(s,0,0,600,848);
+    v.style.filter=bpp===1?'grayscale(1)':'';
+    box.append(`Sheet ${i+1} of ${groups.length}`,v);
+  }
+  say(groups.length?`Sheets of paper: ${groups.length}. Check below, then press Print.`:'No pages match those numbers.');
+  $('go').disabled=!groups.length;
+}
+function thumbs(){
+  $('thumbs').replaceChildren(...items.filter(i=>i.photo).map((it,i)=>{
+    const b=document.createElement('button'); b.textContent='Edit photo '+(i+1); b.onclick=()=>edit(it); return b;}));
+}
+function draw(){$('ed').getContext('2d').drawImage(base,0,0,$('ed').width,$('ed').height);}
+async function edit(it){
+  editing=it; base=await pic(it);
+  const k=Math.min(1,1000/Math.max(base.width,base.height));
+  $('ed').width=base.width*k; $('ed').height=base.height*k; draw(); $('editor').hidden=false;
+}
+const at=e=>{const r=$('ed').getBoundingClientRect(), f=n=>Math.min(1,Math.max(0,n)); return [f((e.clientX-r.left)/r.width),f((e.clientY-r.top)/r.height)];};
+$('ed').onpointerdown=e=>{start=at(e); $('ed').setPointerCapture(e.pointerId);};
+$('ed').onpointermove=e=>{
+  if(!start) return;
+  const [a,b]=start,[c,d]=at(e), ed=$('ed'), g=ed.getContext('2d');
+  draw(); g.lineWidth=6; g.strokeStyle='#0c6'; g.strokeRect(a*ed.width,b*ed.height,(c-a)*ed.width,(d-b)*ed.height);
+};
+$('ed').onpointercancel=()=>{start=null; draw();};
+$('ed').onpointerup=async e=>{
+  if(!start) return;
+  const [a,b]=start,[c,d]=at(e), w=Math.abs(c-a), h=Math.abs(d-b); start=null;
+  if(w<.05||h<.05) return draw();
+  const [x,y,cw,ch]=editing.crop;
+  editing.crop=[x+Math.min(a,c)*cw,y+Math.min(b,d)*ch,w*cw,h*ch];
+  await edit(editing); preview();
+};
+document.querySelectorAll('[data-e]').forEach(btn=>btn.onclick=async()=>{
+  const it=editing, e=btn.dataset.e;
+  if(e==='del'){
+    items=items.filter(x=>x!==it); $('editor').hidden=true;
+    if(!items.length) return clearAll();
+    thumbs(); return preview();
+  }
+  if(e==='rot'){it.rot=(it.rot+1)%4; it.crop=[0,0,1,1];}
+  if(e==='con') it.k*=1.2;
+  if(e==='bright') it.b*=1.15;
+  if(e==='dark') it.b/=1.15;
+  if(e==='reset') Object.assign(it,fresh());
+  await edit(it); preview();
+});
+$('done').onclick=()=>$('editor').hidden=true;
+function clearAll(){
+  gen++; items=[]; $('options').hidden=true; $('editor').hidden=true; $('preview').replaceChildren();
+  $('pages').value=''; $('layout').value='1'; $('pick').textContent='Choose file'; say('Choose a file or photos to print.');
+}
+$('clear').onclick=clearAll;
+
+async function load(files){
+  say('Please wait. Opening…');
+  try{
+    const add=[];
+    for(const f of files){
+      const n=f.name.toLowerCase(); let list;
+      if(f.type.startsWith('image/')){const bmp=await createImageBitmap(f); add.push({get:()=>bmp,photo:true,...fresh()}); continue;}
+      if(n.endsWith('.pdf')||f.type==='application/pdf') list=await fromPdf(f);
+      else if(n.endsWith('.docx')||f.type.includes('wordprocessingml')) list=await fromWord(f);
+      else throw Error(n.endsWith('.doc')?'This is an old Word file. Save it as PDF first.':'This type of file cannot be printed.');
+      add.push(...list.map(get=>({get})));
+    }
+    const append=isPhoto()&&add.every(i=>i.photo), all=append?items.concat(add):add;
+    if(!append) clearAll();
+    items=all; $('options').hidden=false;
+    $('pick').textContent=isPhoto()?'Add another photo':'Choose a different file';
+    thumbs(); await preview();
+  }catch(e){say('Could not open. '+e.message);}
+}
+$('file').onchange=e=>{const f=[...e.target.files]; e.target.value=''; if(f.length) load(f);};
+['layout','pages','fill'].forEach(id=>$(id).onchange=preview);
+const colour=c=>{bpp=c?3:1; $('col').className=c?'on':''; $('bw').className=c?'':'on'; preview();};
+$('bw').onclick=()=>colour(false); $('col').onclick=()=>colour(true);
+const count=d=>{copies=Math.min(10,Math.max(1,copies+d)); $('copies').textContent=copies+(copies>1?' copies':' copy');};
+$('less').onclick=()=>count(-1); $('more').onclick=()=>count(1);
+function busy(b){document.querySelectorAll('button,input,select').forEach(e=>e.disabled=b&&e.id!=='stop'); $('stop').hidden=!b;}
+$('stop').onclick=()=>{stop=true; say('Stopping…');};
+
+$('go').onclick=async()=>{
+  let lock; stop=false; $('editor').hidden=true; busy(true);
+  try{
+    await openPrinter();
+    lock=await navigator.wakeLock?.request('screen').catch(()=>null);
+    const groups=plan(), done=[]; if($('rev').checked) groups.reverse();
+    await send(bytes(jobStart(bpp)));
+    for(let c=0;c<copies&&!stop;c++) for(let i=0;i<groups.length&&!stop;i++){
+      say(`Printing sheet ${i+1} of ${groups.length}. Please wait…`);
+      done[i]=done[i]||await encodePage(await compose(groups[i]),bpp);
+      await send(done[i]);
+    }
+    await send(bytes(UEL+UEL));
+    say(stop?'Stopped.':'Sent to the printer. Collect your paper.');
+  }catch(e){say('Not printed. Check the cable, switch the printer off and on, then press Print again. ('+e.message+')');}
+  lock?.release(); await dev?.close().catch(()=>{}); busy(false);
+};
+
+navigator.serviceWorker?.register('sw.js');
+const shared=+new URLSearchParams(location.search).get('shared');
+if(shared) caches.open('shared').then(async c=>{
+  const files=[];
+  for(let i=0;i<shared;i++){
+    const r=await c.match('shared-'+i); if(!r) continue;
+    const b=await r.blob(); files.push(new File([b],decodeURIComponent(r.headers.get('x-name')),{type:b.type}));
+  }
+  history.replaceState(null,'','./'); load(files);
+});
+</script>
