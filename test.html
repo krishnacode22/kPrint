@@ -1,0 +1,105 @@
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>kPrint printer test</title>
+<style>:root{color-scheme:light dark}body{font:18px system-ui;margin:16px}button{display:block;width:100%;padding:16px;margin:10px 0;font:bold 20px system-ui}pre{white-space:pre-wrap;word-break:break-all;font-size:15px}</style>
+<h2>Printer test</h2>
+<p>Switch the printer off and on, run one test, and wait a full minute.</p>
+<button data-t="info">0. Printer details</button>
+<button data-t="A">Test A</button>
+<button data-t="B">Test B</button>
+<button data-t="C">Test C</button>
+<pre id="log"></pre>
+<script>
+const W=2480,H=3507,UEL='\x1b%-12345X';
+const log=s=>document.getElementById('log').textContent+=s+'\n';
+const bytes=s=>new TextEncoder().encode(s), wait=ms=>new Promise(r=>setTimeout(r,ms));
+
+async function open(){
+  const d=(await navigator.usb.getDevices()).find(d=>d.vendorId===0x04f9)
+    ||await navigator.usb.requestDevice({filters:[{vendorId:0x04f9}]});
+  await d.open();
+  if(!d.configuration) await d.selectConfiguration(1);
+  let pick;
+  for(const i of d.configuration.interfaces) for(const a of i.alternates){
+    log(`Interface ${i.interfaceNumber}.${a.alternateSetting}: ${a.interfaceClass}/${a.interfaceSubclass}/${a.interfaceProtocol} `
+      +a.endpoints.map(e=>e.direction+e.endpointNumber).join(' '));
+    const out=a.endpoints.find(e=>e.direction==='out'&&e.type==='bulk');
+    if(!pick&&a.interfaceClass===7&&a.interfaceProtocol<=2&&out)
+      pick={n:i.interfaceNumber,alt:a.alternateSetting,out:out.endpointNumber,
+        in:a.endpoints.find(e=>e.direction==='in')?.endpointNumber};
+  }
+  await d.claimInterface(pick.n);
+  await d.selectAlternateInterface(pick.n,pick.alt);
+  return [d,pick];
+}
+
+function page(name,dpi){
+  const c=document.createElement('canvas'); c.width=W; c.height=H;
+  const g=c.getContext('2d'); g.fillStyle='#fff'; g.fillRect(0,0,W,H);
+  g.fillStyle='#000'; g.font='bold 300px sans-serif'; g.fillText('TEST '+name,400,800);
+  g.fillRect(400,950,1600,80);
+  const px=g.getImageData(0,0,W,H).data, s=dpi/300, w=W*s, h=H*s;
+  const hd=new Uint8Array(1796), v=new DataView(hd.buffer);
+  hd.set(bytes('PwgRaster'),0);
+  if(name==='C') hd.set(bytes('auto'),128);
+  else hd.set(bytes('iso_a4_210x297mm'),1732);
+  const f=[[276,dpi],[280,dpi],[352,595],[356,842],[372,w],[376,h],[384,8],[388,8],[392,w],[400,18],[420,1]];
+  if(name!=='C') f.push([340,1],[456,1],[460,1],[472,w],[476,h],[480,0xffffff]);
+  for(const [o,x] of f) v.setUint32(o,x);
+  const out=[hd];
+  for(let y=0;y<H;y++){
+    const line=[s-1];
+    for(let x=0;x<W;){
+      const val=px[(y*W+x)*4]; let n=1;
+      while(x+n<W&&(n+1)*s<=128&&px[(y*W+x+n)*4]===val) n++;
+      line.push(n*s-1,val); x+=n;
+    }
+    out.push(new Uint8Array(line));
+  }
+  return out;
+}
+
+async function job(name){
+  const dpi=name==='B'?600:300, q=name==='A'?'DRAFT':'NORMAL';
+  let start,end;
+  if(name==='C'){
+    start=UEL+'@PJL \n'+['PAPER=A4','BORDERLESS=OFF','JTTOPMARGIN=300','JTBOTMARGIN=300','JTLEFTMARGIN=300',
+      'JTRIGHTMARGIN=300','RENDERMODE=GRAYSCALE','PRINTQUALITY=NORMAL','DUPLEX=OFF','MEDIATYPE=REGULAR',
+      'SOURCETRAY=AUTO','FIDELITY=TRUE'].map(x=>'@PJL SET '+x+'\n').join('')+'@PJL ENTER LANGUAGE=PWGRASTER\n';
+    end=UEL+UEL;
+  }else{
+    start=UEL+'@PJL JOB NAME="kPrint"\r\n'+['PAPER=A4','MEDIATYPE=PLAIN','PRINTQUALITY='+q,'RENDERMODE=GRAYSCALE',
+      'DUPLEX=OFF','BORDERLESS=OFF','JTTOPMARGIN=0','JTBOTMARGIN=0','JTLEFTMARGIN=0','JTRIGHTMARGIN=0']
+      .map(x=>'@PJL SET '+x+'\r\n').join('')+'@PJL ENTER LANGUAGE=PWGRASTER\r\n';
+    end=UEL+'@PJL EOJ NAME="kPrint"\r\n'+UEL;
+  }
+  return new Uint8Array(await new Blob([start,'RaS2',...page(name,dpi),end]).arrayBuffer());
+}
+
+document.querySelectorAll('button').forEach(b=>b.onclick=async()=>{
+  const t=b.dataset.t; document.getElementById('log').textContent=''; b.disabled=true;
+  try{
+    const [d,p]=await open();
+    if(t==='info'){
+      log(d.productName);
+      const r=await d.controlTransferIn({requestType:'class',recipient:'interface',request:0,value:0,index:(p.n<<8)|p.alt},1023);
+      log('ID: '+new TextDecoder().decode(r.data.buffer.slice(2)));
+      await d.transferOut(p.out,bytes(UEL+'@PJL \r\n@PJL INFO STATUS\r\n'+UEL));
+      if(p.in){
+        const s=await Promise.race([d.transferIn(p.in,1024),wait(4000)]);
+        log('Status: '+(s?new TextDecoder().decode(s.data):'no reply'));
+      }
+    }else{
+      const data=await job(t);
+      for(let i=0;i<data.length;i+=16384){
+        const r=await d.transferOut(p.out,data.slice(i,i+16384));
+        if(r.status!=='ok') throw Error('USB '+r.status);
+      }
+      log(`Test ${t}: sent ${data.length} bytes. Keep the cable in for 1 minute.`);
+      await wait(60000);
+    }
+    await d.close(); log('Finished.');
+  }catch(e){log('Error: '+e.message);}
+  b.disabled=false;
+});
+</script>
