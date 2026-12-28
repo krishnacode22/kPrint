@@ -55,8 +55,10 @@ const bytes=s=>new TextEncoder().encode(s);
 let pages=[],bpp=1,copies=1,dev,ep;
 
 async function openPrinter(){
-  dev=(await navigator.usb.getDevices()).find(d=>d.vendorId===0x04f9)
+  const found=(await navigator.usb.getDevices()).find(d=>d.vendorId===0x04f9)
     ||await navigator.usb.requestDevice({filters:[{vendorId:0x04f9}]});
+  if(found===dev&&dev.opened) return; // stay connected: closing early may cancel the job
+  dev=found;
   await dev.open();
   if(!dev.configuration) await dev.selectConfiguration(1);
   for(const i of dev.configuration.interfaces) for(const a of i.alternates){
@@ -312,16 +314,16 @@ $('go').onclick=async()=>{
     await openPrinter();
     lock=await navigator.wakeLock?.request('screen').catch(()=>null);
     const groups=plan(), done=[]; if($('rev').checked) groups.reverse();
-    await send(bytes(jobStart(bpp)));
     for(let c=0;c<copies&&!stop;c++) for(let i=0;i<groups.length&&!stop;i++){
       say(`Printing sheet ${i+1} of ${groups.length}. Please wait…`);
       done[i]=done[i]||await encodePage(await compose(groups[i]),bpp);
+      if(c===0&&i===0) await send(bytes(jobStart(bpp))); // start only once page 1 is ready
       await send(done[i]);
     }
     await send(bytes(UEL+UEL));
-    say(stop?'Stopped.':'Sent to the printer. Collect your paper.');
-  }catch(e){say('Not printed. Check the cable, switch the printer off and on, then press Print again. ('+e.message+')');}
-  lock?.release(); await dev?.close().catch(()=>{}); busy(false);
+    say(stop?'Stopped.':'Sent. Keep the cable in until the paper comes out.');
+  }catch(e){say('Not printed. Check the cable, switch the printer off and on, then press Print again. ('+e.message+')'); await dev?.close().catch(()=>{}); dev=undefined;}
+  lock?.release(); busy(false);
 };
 
 navigator.serviceWorker?.register('sw.js');
